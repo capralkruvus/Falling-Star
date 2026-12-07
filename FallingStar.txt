@@ -1,0 +1,279 @@
+// ============================================================
+// РАСЧЁТ ВРЕМЕНИ ДО СТОЛКНОВЕНИЯ + СИРЕНА
+// ============================================================
+
+IMyShipController _controller;
+IMySoundBlock _siren;
+IMyTextPanel _lcd;
+
+const double TIME_TO_SIREN = 15.0;
+const int SMOOTH_FRAMES = 5;
+
+// Переменные для сирены
+double _sirenTimer = 0.0;
+bool _sirenState = false;
+bool _lastDanger = false;
+
+double _currentHeight = 0;
+Vector3D _currentVelocity = Vector3D.Zero;
+Vector3D _currentGravity = Vector3D.Zero;
+double _timeToImpact = 0;
+double _downSpeed = 0;
+double _downAccel = 0;
+double _smoothedAccel = 0;
+string _methodUsed = "";
+
+Vector3D _lastVelocity = Vector3D.Zero;
+int _frameCount = 0;
+Queue<double> _accelHistory = new Queue<double>();
+
+public Program()
+{
+    Runtime.UpdateFrequency = UpdateFrequency.Update1;
+    FindBlocks();
+}
+
+public void Main(string arg, UpdateType updateSource)
+{
+    if (arg == "refresh")
+        FindBlocks();
+
+    if (_controller == null)
+    {
+        Echo("ERROR: No ship controller found");
+        return;
+    }
+
+    // ============================================================
+    // 1. СБОР ДАННЫХ
+    // ============================================================
+
+    _currentGravity = _controller.GetNaturalGravity();
+    double grav = _currentGravity.Length();
+
+    if (grav < 0.1)
+    {
+        Echo("No gravity (space)");
+        if (_lcd != null) _lcd.WriteText("No gravity (space)");
+        StopSiren();
+        return;
+    }
+
+    if (!_controller.TryGetPlanetElevation(MyPlanetElevation.Surface, out _currentHeight))
+    {
+        Echo("ERROR: No planet elevation");
+        if (_lcd != null) _lcd.WriteText("ERROR: No planet elevation");
+        StopSiren();
+        return;
+    }
+
+    _currentVelocity = _controller.GetShipVelocities().LinearVelocity;
+    Vector3D downDir = Vector3D.Normalize(_currentGravity);
+
+    // ============================================================
+    // 2. СКОРОСТЬ ВНИЗ
+    // ============================================================
+
+    _downSpeed = Vector3D.Dot(_currentVelocity, downDir);
+    if (_downSpeed < 0) _downSpeed = 0;
+
+    // ============================================================
+    // 3. УСКОРЕНИЕ СО СГЛАЖИВАНИЕМ
+    // ============================================================
+
+    _frameCount++;
+
+    if (_frameCount == 1)
+    {
+        _lastVelocity = _currentVelocity;
+        _downAccel = 0;
+        _smoothedAccel = 0;
+        _accelHistory.Clear();
+    }
+    else
+    {
+        double currentDownSpeed = Vector3D.Dot(_currentVelocity, downDir);
+        double lastDownSpeed = Vector3D.Dot(_lastVelocity, downDir);
+        
+        double rawAccel = (currentDownSpeed - lastDownSpeed) / 0.016;
+        
+        if (rawAccel > 30) rawAccel = 30;
+        if (rawAccel < -30) rawAccel = -30;
+        
+        _downAccel = rawAccel;
+        
+        _accelHistory.Enqueue(rawAccel);
+        if (_accelHistory.Count > SMOOTH_FRAMES)
+            _accelHistory.Dequeue();
+        
+        double sum = 0;
+        foreach (double val in _accelHistory)
+            sum += val;
+        _smoothedAccel = sum / _accelHistory.Count;
+        
+        _lastVelocity = _currentVelocity;
+    }
+
+    // ============================================================
+    // 4. РАСЧЁТ ВРЕМЕНИ
+    // ============================================================
+
+    double h = _currentHeight;
+    double v = _downSpeed;
+    double g = grav;
+    double a = _smoothedAccel;
+
+    string mode = "";
+    double timeToImpact = 0;
+
+    if (v <= 0.01)
+    {
+        timeToImpact = double.PositiveInfinity;
+        mode = "NO SPEED";
+    }
+    else if (Math.Abs(a) < 0.5)
+    {
+        timeToImpact = h / v;
+        mode = "FIXED SPEED";
+    }
+    else if (a > 7.0)
+    {
+        double discriminant = v * v + 2 * g * h;
+        if (discriminant < 0)
+        {
+            timeToImpact = double.PositiveInfinity;
+        }
+        else
+        {
+            timeToImpact = (Math.Sqrt(discriminant) - v) / g;
+            if (timeToImpact < 0) timeToImpact = double.PositiveInfinity;
+        }
+        mode = "FREE FALL";
+    }
+    else if (a < -0.5)
+    {
+        timeToImpact = h / v;
+        mode = "BRAKING";
+    }
+    else
+    {
+        double discriminant = v * v + 2 * a * h;
+        if (discriminant < 0)
+        {
+            timeToImpact = double.PositiveInfinity;
+        }
+        else
+        {
+            timeToImpact = (Math.Sqrt(discriminant) - v) / a;
+            if (timeToImpact < 0) timeToImpact = double.PositiveInfinity;
+        }
+        mode = "CHANGING";
+    }
+
+    _timeToImpact = timeToImpact;
+
+    // ============================================================
+    // 5. СИРЕНА
+    // ============================================================
+
+    bool danger = _timeToImpact < TIME_TO_SIREN && !double.IsInfinity(_timeToImpact);
+    UpdateSiren(danger);
+
+    // ============================================================
+    // 6. ВЫВОД НА LCD
+    // ============================================================
+
+    string timeStr = double.IsInfinity(_timeToImpact) ? "INF" : _timeToImpact.ToString("F1");
+    string statusStr = danger ? "DANGER! PULL UP!" : "SAFE";
+    
+    string output = 
+        "=========================================\n" +
+        $"HEIGHT:        {_currentHeight:F0} m\n" +
+        $"DOWN SPEED:    {_downSpeed:F1} m/s\n" +
+        $"RAW ACCEL:     {_downAccel:F2} m/s²\n" +
+        $"SMOOTH ACCEL:  {_smoothedAccel:F2} m/s²\n" +
+        $"GRAVITY:       {grav:F2} m/s²\n" +
+        $"FRAME:         {_frameCount}\n" +
+        $"MODE:          {mode}\n" +
+        $"TIME TO IMPACT:{timeStr} s\n" +
+        $"SIREN:         {(danger ? "ON" : "OFF")}\n" +
+        $"STATUS:        {statusStr}\n" +
+        "=========================================";
+
+    Echo(output);
+
+    if (_lcd != null)
+    {
+        _lcd.ContentType = ContentType.TEXT_AND_IMAGE;
+        _lcd.FontSize = 0.8f;
+        _lcd.Font = "Monospace";
+        _lcd.WriteText(output);
+    }
+}
+
+// ============================================================
+// МЕТОДЫ ДЛЯ СИРЕНЫ
+// ============================================================
+
+void UpdateSiren(bool danger)
+{
+    if (!danger)
+    {
+        StopSiren();
+        _lastDanger = false;
+        return;
+    }
+
+    if (!_lastDanger)
+    {
+        _sirenTimer = 0.0;
+        _sirenState = true;
+        if (_siren != null) _siren.Play();
+        _lastDanger = true;
+        return;
+    }
+
+    _sirenTimer += Runtime.TimeSinceLastRun.TotalSeconds;
+    if (_sirenTimer >= 0.190)
+    {
+        _sirenTimer -= 0.190;
+        _sirenState = !_sirenState;
+        if (_siren != null)
+        {
+            if (_sirenState) _siren.Play();
+            else _siren.Stop();
+        }
+    }
+}
+
+void StopSiren()
+{
+    _sirenTimer = 0.0;
+    _sirenState = false;
+    if (_siren != null) _siren.Stop();
+}
+
+// ============================================================
+// ПОИСК БЛОКОВ
+// ============================================================
+
+void FindBlocks()
+{
+    List<IMyShipController> controllers = new List<IMyShipController>();
+    GridTerminalSystem.GetBlocksOfType(controllers, b => b.IsSameConstructAs(Me));
+    _controller = controllers.Count > 0 ? controllers[0] : null;
+
+    List<IMySoundBlock> sounds = new List<IMySoundBlock>();
+    GridTerminalSystem.GetBlocksOfType(sounds, b => b.IsSameConstructAs(Me) && b.CustomName.Contains("SIREN"));
+    _siren = sounds.Count > 0 ? sounds[0] : null;
+
+    List<IMyTextPanel> panels = new List<IMyTextPanel>();
+    GridTerminalSystem.GetBlocksOfType(panels, b => b.IsSameConstructAs(Me) && b.CustomName.Contains("FallingStar"));
+    _lcd = panels.Count > 0 ? panels[0] : null;
+
+    if (_siren == null)
+        Echo("WARNING: No sound block with 'SIREN' in name found");
+    
+    if (_lcd == null)
+        Echo("WARNING: No LCD with 'FallingStar' in name found");
+}

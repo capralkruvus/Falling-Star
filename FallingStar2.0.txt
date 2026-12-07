@@ -1,0 +1,360 @@
+// ============================================================
+// РАСЧЁТ ВРЕМЕНИ ДО СТОЛКНОВЕНИЯ + STOP DISTANCE (отдельный метод)
+// ============================================================
+
+IMyShipController _controller;
+IMySoundBlock _siren;
+IMyTextPanel _lcd;
+
+const double TIME_TO_SIREN = 15.0;
+const int SMOOTH_FRAMES = 5;
+
+// Переменные для сирены
+double _sirenTimer = 0.0;
+bool _sirenState = false;
+bool _lastDanger = false;
+
+double _currentHeight = 0;
+Vector3D _currentVelocity = Vector3D.Zero;
+Vector3D _currentGravity = Vector3D.Zero;
+double _timeToImpact = 0;
+double _downSpeed = 0;
+double _downAccel = 0;
+double _smoothedAccel = 0;
+string _methodUsed = "";
+
+Vector3D _lastVelocity = Vector3D.Zero;
+int _frameCount = 0;
+Queue<double> _accelHistory = new Queue<double>();
+
+// ============================================================
+// ДЛЯ STOP DISTANCE
+// ============================================================
+List<IMyThrust> _thrusters = new List<IMyThrust>();
+double _shipMass = 0;
+
+public Program()
+{
+    Runtime.UpdateFrequency = UpdateFrequency.Update1;
+    FindBlocks();
+}
+
+public void Main(string arg, UpdateType updateSource)
+{
+    if (arg == "refresh")
+        FindBlocks();
+
+    if (_controller == null)
+    {
+        Echo("ERROR: No ship controller found");
+        return;
+    }
+
+    // ============================================================
+    // 1. СБОР ДАННЫХ
+    // ============================================================
+
+    _currentGravity = _controller.GetNaturalGravity();
+    double grav = _currentGravity.Length();
+
+    // Собираем двигатели и массу
+    GridTerminalSystem.GetBlocksOfType<IMyThrust>(_thrusters, t => t.IsSameConstructAs(Me));
+    _shipMass = _controller.CalculateShipMass().PhysicalMass;
+    _currentVelocity = _controller.GetShipVelocities().LinearVelocity;
+
+    // Если есть гравитация - считаем время до столкновения
+    if (grav >= 0.1)
+    {
+        if (!_controller.TryGetPlanetElevation(MyPlanetElevation.Surface, out _currentHeight))
+        {
+            Echo("ERROR: No planet elevation");
+            if (_lcd != null) _lcd.WriteText("ERROR: No planet elevation");
+            StopSiren();
+            return;
+        }
+
+        Vector3D downDir = Vector3D.Normalize(_currentGravity);
+
+        _downSpeed = Vector3D.Dot(_currentVelocity, downDir);
+        if (_downSpeed < 0) _downSpeed = 0;
+
+        _frameCount++;
+
+        if (_frameCount == 1)
+        {
+            _lastVelocity = _currentVelocity;
+            _downAccel = 0;
+            _smoothedAccel = 0;
+            _accelHistory.Clear();
+        }
+        else
+        {
+            double currentDownSpeed = Vector3D.Dot(_currentVelocity, downDir);
+            double lastDownSpeed = Vector3D.Dot(_lastVelocity, downDir);
+            
+            double rawAccel = (currentDownSpeed - lastDownSpeed) / 0.016;
+            
+            if (rawAccel > 30) rawAccel = 30;
+            if (rawAccel < -30) rawAccel = -30;
+            
+            _downAccel = rawAccel;
+            
+            _accelHistory.Enqueue(rawAccel);
+            if (_accelHistory.Count > SMOOTH_FRAMES)
+                _accelHistory.Dequeue();
+            
+            double sum = 0;
+            foreach (double val in _accelHistory)
+                sum += val;
+            _smoothedAccel = sum / _accelHistory.Count;
+            
+            _lastVelocity = _currentVelocity;
+        }
+
+        double h = _currentHeight;
+        double v = _downSpeed;
+        double g = grav;
+        double a = _smoothedAccel;
+
+        string mode = "";
+        double timeToImpact = 0;
+
+        if (v <= 0.01)
+        {
+            timeToImpact = double.PositiveInfinity;
+            mode = "NO SPEED";
+        }
+        else if (Math.Abs(a) < 0.5)
+        {
+            timeToImpact = h / v;
+            mode = "FIXED SPEED";
+        }
+        else if (Math.Abs(a - g) < 0.5)  // a примерно равно g СВОБОДНОЕ ПАДЕНИЕ
+        {
+            double discriminant = v * v + 2 * g * h;
+            if (discriminant < 0)
+            {
+                timeToImpact = double.PositiveInfinity;
+            }
+            else
+            {
+                timeToImpact = (Math.Sqrt(discriminant) - v) / g;
+                if (timeToImpact < 0) timeToImpact = double.PositiveInfinity;
+            }
+            mode = "FREE FALL";
+        }
+        else if (a < -0.5)
+        {
+            timeToImpact = h / v;
+            mode = "BRAKING";
+        }
+        else
+        {
+            double discriminant = v * v + 2 * a * h;
+            if (discriminant < 0)
+            {
+                timeToImpact = double.PositiveInfinity;
+            }
+            else
+            {
+                timeToImpact = (Math.Sqrt(discriminant) - v) / a;
+                if (timeToImpact < 0) timeToImpact = double.PositiveInfinity;
+            }
+            mode = "CHANGING";
+        }
+
+        _timeToImpact = timeToImpact;
+
+        bool danger = _timeToImpact < TIME_TO_SIREN && !double.IsInfinity(_timeToImpact);
+        UpdateSiren(danger);
+
+        string timeStr = double.IsInfinity(_timeToImpact) ? "INF" : _timeToImpact.ToString("F1");
+        string statusStr = danger ? "DANGER! PULL UP!" : "SAFE";
+        
+        string output = 
+            "=========================================\n" +
+            $"HEIGHT:        {_currentHeight:F0} m\n" +
+            $"DOWN SPEED:    {_downSpeed:F1} m/s\n" +
+            $"RAW ACCEL:     {_downAccel:F2} m/s²\n" +
+            $"SMOOTH ACCEL:  {_smoothedAccel:F2} m/s²\n" +
+            $"GRAVITY:       {grav:F2} m/s²\n" +
+            $"FRAME:         {_frameCount}\n" +
+            $"MODE:          {mode}\n" +
+            $"TIME TO IMPACT:{timeStr} s\n" +
+            $"SIREN:         {(danger ? "ON" : "OFF")}\n" +
+            $"STATUS:        {statusStr}\n" +
+            "=========================================";
+
+        Echo(output);
+        if (_lcd != null)
+        {
+            _lcd.ContentType = ContentType.TEXT_AND_IMAGE;
+            _lcd.FontSize = 0.8f;
+            _lcd.Font = "Monospace";
+            _lcd.WriteText(output);
+        }
+    }
+    else
+    {
+        // ============================================================
+        // КОСМОС - ВЫЗЫВАЕМ ОТДЕЛЬНЫЙ МЕТОД ДЛЯ STOP DISTANCE
+        // ============================================================
+
+        string output = CalculateStopDistance();
+        
+        Echo(output);
+        if (_lcd != null)
+        {
+            _lcd.ContentType = ContentType.TEXT_AND_IMAGE;
+            _lcd.FontSize = 0.8f;
+            _lcd.Font = "Monospace";
+            _lcd.WriteText(output);
+        }
+    }
+}
+
+// ============================================================
+// ОТДЕЛЬНЫЙ МЕТОД ДЛЯ STOP DISTANCE
+// ============================================================
+
+string CalculateStopDistance()
+{
+    Vector3D worldVelocity = _currentVelocity;
+    double speed = worldVelocity.Length();
+    
+    if (speed < 0.5)
+    {
+        return 
+            "=========================================\n" +
+            $"NO GRAVITY (SPACE)\n" +
+            $"SPEED:         0.0 m/s\n" +
+            $"STOP DIST:     0 m\n" +
+            $"STOP TIME:     0.0 s\n" +
+            $"MASS:          {_shipMass/1000.0:F1} t\n" +
+            "=========================================";
+    }
+    
+    Vector3D moveDir = Vector3D.Normalize(worldVelocity);
+    
+    // Суммируем тягу ТОЛЬКО против движения
+    double totalThrust = 0;
+    foreach (var t in _thrusters)
+    {
+        if (!t.IsWorking) continue;
+        
+        Vector3D thrustDir = Vector3D.TransformNormal(t.WorldMatrix.Forward, _controller.WorldMatrix);
+        double dot = Vector3D.Dot(thrustDir, moveDir);
+        if (dot < 0)
+        {
+            totalThrust += t.MaxEffectiveThrust * Math.Abs(dot);
+        }
+    }
+    
+    double acceleration = totalThrust / Math.Max(1, _shipMass);
+    
+    double stopDistance, stopTime;
+    
+    if (acceleration > 0.01)
+    {
+        stopTime = speed / acceleration;
+        stopDistance = speed * stopTime - 0.5 * acceleration * stopTime * stopTime;
+    }
+    else
+    {
+        stopTime = double.PositiveInfinity;
+        stopDistance = double.PositiveInfinity;
+    }
+    
+    // Форматируем вывод
+    string distStr;
+    if (double.IsInfinity(stopDistance) || stopDistance > 1000000)
+    {
+        distStr = "NO BRAKES";
+    }
+    else if (stopDistance >= 1000)
+    {
+        distStr = (stopDistance / 1000).ToString("F2") + " km";
+    }
+    else
+    {
+        distStr = stopDistance.ToString("F0") + " m";
+    }
+    
+    string timeStr = double.IsInfinity(stopTime) ? "INF" : stopTime.ToString("F1");
+    
+    return 
+        "=========================================\n" +
+        $"NO GRAVITY (SPACE)\n" +
+        $"SPEED:         {speed:F1} m/s\n" +
+        $"STOP DIST:     {distStr}\n" +
+        $"STOP TIME:     {timeStr} s\n" +
+        $"MASS:          {_shipMass/1000.0:F1} t\n" +
+        $"=========================================";
+}
+
+// ============================================================
+// МЕТОДЫ ДЛЯ СИРЕНЫ
+// ============================================================
+
+void UpdateSiren(bool danger)
+{
+    if (!danger)
+    {
+        StopSiren();
+        _lastDanger = false;
+        return;
+    }
+
+    if (!_lastDanger)
+    {
+        _sirenTimer = 0.0;
+        _sirenState = true;
+        if (_siren != null) _siren.Play();
+        _lastDanger = true;
+        return;
+    }
+
+    _sirenTimer += Runtime.TimeSinceLastRun.TotalSeconds;
+    if (_sirenTimer >= 0.190)
+    {
+        _sirenTimer -= 0.190;
+        _sirenState = !_sirenState;
+        if (_siren != null)
+        {
+            if (_sirenState) _siren.Play();
+            else _siren.Stop();
+        }
+    }
+}
+
+void StopSiren()
+{
+    _sirenTimer = 0.0;
+    _sirenState = false;
+    if (_siren != null) _siren.Stop();
+}
+
+// ============================================================
+// ПОИСК БЛОКОВ
+// ============================================================
+
+void FindBlocks()
+{
+    List<IMyShipController> controllers = new List<IMyShipController>();
+    GridTerminalSystem.GetBlocksOfType(controllers, b => b.IsSameConstructAs(Me));
+    _controller = controllers.Count > 0 ? controllers[0] : null;
+
+    List<IMySoundBlock> sounds = new List<IMySoundBlock>();
+    GridTerminalSystem.GetBlocksOfType(sounds, b => b.IsSameConstructAs(Me) && b.CustomName.Contains("SIREN"));
+    _siren = sounds.Count > 0 ? sounds[0] : null;
+
+    List<IMyTextPanel> panels = new List<IMyTextPanel>();
+    GridTerminalSystem.GetBlocksOfType(panels, b => b.IsSameConstructAs(Me) && b.CustomName.Contains("FallingStar"));
+    _lcd = panels.Count > 0 ? panels[0] : null;
+
+    if (_siren == null)
+        Echo("WARNING: No sound block with 'SIREN' in name found");
+    
+    if (_lcd == null)
+        Echo("WARNING: No LCD with 'FallingStar' in name found");
+}
