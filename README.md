@@ -1,4 +1,5 @@
-FALLING STAR
+FALLING STAR<img width="1672" height="941" alt="thumb" src="https://github.com/user-attachments/assets/e20b9407-4ba1-4d97-9ac9-3dda9b7e86d5" />
+
 
 FALLING STAR — бортовая система контроля полёта для Space Engineers, объединяющая мониторинг состояния корабля, анализ опасностей, автоматическое торможение и помощь в управлении.
 
